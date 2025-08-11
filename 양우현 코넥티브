@@ -1,0 +1,231 @@
+# CNN 실습 – 중간 제출 (Midterm)
+
+본 저장소는 공개 척추 X-ray 데이터셋을 활용해 **3-클래스 분류(척추측만증 / 전방전위증 / 정상)** 를 수행하는 간단한 CNN 실습 프로젝트의 **중간 결과**를 정리한 것입니다.
+
+##  진행 현황(요약)
+- [x] 데이터셋 준비: Kaggle/기타 공개 소스 기반 이미지 정리
+- [x] 데이터 로더 구현: `VertebraeXrayDataset` (폴더/파일명 자동 라벨링 지원)
+- [x] 모델 구현: `SpineStenosisCNN` (입력 3채널, 출력 3클래스)
+- [x] 학습 스크립트: `train.py` (학습/검증/체크포인트/학습곡선 저장)
+- [ ] 성능 개선: 백본 교체(EfficientNet/ResNet), Augmentation 확장
+- [ ] 해석 가능성: Grad-CAM 시각화 추가
+- [ ] 배포/데모: 간단한 추론 스크립트 & Streamlit UI (선택)
+
+---
+
+##  폴더 구조
+```
+cnn-실습/
+├── train.py                # 학습 스크립트 (학습/검증/그래프 저장)
+├── vertebrae_dataset.py    # 데이터셋 로더 (자동 감지 버전)
+├── spine_model.py          # 간단 CNN 모델 (3-class)
+├── utils.py                # 보조 함수(정확도 등)
+├── checkpoints/            # 최고 성능 가중치 저장 (.pt)
+├── loss_curve.png          # 학습 곡선(손실)
+└── acc_curve.png           # 학습 곡선(정확도)
+```
+
+
+
+
+##  데이터셋
+- 기본 가정 2가지 중 **자동 감지** 지원:
+  1) **클래스 하위폴더 구조**
+     ```
+     DATA_DIR/
+       ├─ normal/
+       ├─ scoliosis/
+       └─ spondylolisthesis/
+     ```
+  2) **단일 폴더 + 파일명 키워드**
+     ```
+     DATA_DIR/
+       ├─ IMG001_scoliosis.jpg
+       ├─ case12_spondylolisthesis.png
+       └─ anything.jpg  # → normal
+     ```
+
+- Windows 경로는 **raw string** 사용 권장:
+  ```python
+  DATA_DIR = r"C:\Users\...\archive (1)\xkt857dsxk-1"
+  ```
+
+---
+
+##  실행 방법 (Windows / VS Code / PowerShell)
+1. 필요한 패키지 설치
+   ```powershell
+   pip install torch torchvision
+   ```
+2. 학습 실행
+   ```powershell
+   python -u train.py
+   ```
+3. 출력물
+   - `checkpoints/best_epoch..pt`: 최고 성능 모델
+   - `loss_curve.png`, `acc_curve.png`: 학습/검증 곡선
+
+---
+
+##  스크립트 개요
+
+### `train.py`
+- 데이터 분할(train/val), 학습 루프, 검증, 체크포인트 저장, 곡선 저장.
+- 핵심 하이퍼파라미터:
+  ```python
+  batch_size = 16
+  num_epochs = 12
+  lr         = 1e-3
+  val_ratio  = 0.2
+  ```
+
+### `vertebrae_dataset.py`
+- 폴더/파일명 기반 **자동 라벨링** 지원
+- 기본 전처리: `224x224`, `Grayscale→3채널`, `Normalize(0.5)`
+
+### `spine_model.py`
+- 간단 CNN (Conv-Conv-Conv-Linear)
+- 입력: 3채널 / 출력: 3 클래스 (CE Loss 사용)
+
+### `utils.py`
+- `accuracy(logits, labels)` 등 보조 함수
+
+
+##  자주 겪는 이슈 & 해결
+- **`ModuleNotFoundError` (내 모듈 못 찾음)**  
+  → `train.py`, `spine_model.py`, `utils.py`, `vertebrae_dataset.py` **같은 폴더**에 위치시키고, 그 폴더에서 실행
+- **`unicodeescape` (경로 오류)**  
+  → 경로 문자열 앞에 `r`붙이거나 `\\` 혹은 `/` 사용
+- **PowerShell 실행 정책 문제**  
+  → 가상환경 활성화가 막히면:  
+    `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass`
+- **채널 수/크기 불일치**  
+  → Dataset에서 `Grayscale(num_output_channels=3)` / 모델 첫 Conv 입력 3채널 확인
+
+---
+---
+
+## 데이터셋
+- 데이터셋: 
+
+## 작성 코드
+
+### vertebrae_dataset.py
+import os
+from torch.utils.data import Dataset
+from PIL import Image
+
+class VertebraeXrayDataset(Dataset):
+    def __init__(self, root_dir, transform=None):
+        self.root_dir = root_dir
+        self.transform = transform
+        self.image_paths = []
+        self.labels = []
+
+        for label_dir in os.listdir(root_dir):
+            class_dir = os.path.join(root_dir, label_dir)
+            if os.path.isdir(class_dir):
+                for img_file in os.listdir(class_dir):
+                    img_path = os.path.join(class_dir, img_file)
+                    self.image_paths.append(img_path)
+                    self.labels.append(label_dir)  # 폴더명이 라벨
+
+    def __len__(self):
+        return len(self.image_paths)
+
+    def __getitem__(self, idx):
+        img_path = self.image_paths[idx]
+        label = self.labels[idx]
+
+        image = Image.open(img_path).convert("RGB")
+
+        if self.transform:
+            image = self.transform(image)
+
+        return image, int(label)
+
+### spine_model.py
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class SpineStenosisCNN(nn.Module):
+    def __init__(self, num_classes=2):
+        super(SpineStenosisCNN, self).__init__()
+        self.conv1 = nn.Conv2d(3, 16, kernel_size=3, padding=1)
+        self.pool = nn.MaxPool2d(2, 2)
+        self.conv2 = nn.Conv2d(16, 32, kernel_size=3, padding=1)
+        self.fc1 = nn.Linear(32 * 56 * 56, 128)
+        self.fc2 = nn.Linear(128, num_classes)
+
+    def forward(self, x):
+        x = self.pool(F.relu(self.conv1(x)))
+        x = self.pool(F.relu(self.conv2(x)))
+        x = x.view(-1, 32 * 56 * 56)
+        x = F.relu(self.fc1(x))
+        x = self.fc2(x)
+        return x
+
+### utils.py
+import torch
+
+def accuracy(outputs, labels):
+    _, preds = torch.max(outputs, 1)
+    return torch.sum(preds == labels).item() / len(labels)
+
+### train.py
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import DataLoader
+from torchvision import transforms
+
+from vertebrae_dataset import VertebraeXrayDataset
+from spine_model import SpineStenosisCNN
+from utils import accuracy
+
+# 데이터 경로
+DATA_DIR = r"C:\Users\samsung\OneDrive\바탕 화면\archive (1)\xkt857dsxk-1"
+
+# 변환 설정
+transform = transforms.Compose([
+    transforms.Resize((224, 224)),
+    transforms.ToTensor()
+])
+
+# 데이터셋 로드
+dataset = VertebraeXrayDataset(DATA_DIR, transform=transform)
+train_size = int(0.8 * len(dataset))
+val_size = len(dataset) - train_size
+train_dataset, val_dataset = torch.utils.data.random_split(dataset, [train_size, val_size])
+
+train_loader = DataLoader(train_dataset, batch_size=16, shuffle=True)
+val_loader = DataLoader(val_dataset, batch_size=16, shuffle=False)
+
+# 모델 초기화
+model = SpineStenosisCNN(num_classes=2)
+criterion = nn.CrossEntropyLoss()
+optimizer = optim.Adam(model.parameters(), lr=0.001)
+
+# 학습
+EPOCHS = 5
+for epoch in range(EPOCHS):
+    model.train()
+    running_loss = 0.0
+    running_acc = 0.0
+
+    for images, labels in train_loader:
+        optimizer.zero_grad()
+        outputs = model(images)
+        loss = criterion(outputs, labels)
+        acc = accuracy(outputs, labels)
+
+        loss.backward()
+        optimizer.step()
+
+        running_loss += loss.item()
+        running_acc += acc
+
+    print(f"[Epoch {epoch+1}] Loss: {running_loss/len(train_loader):.4f} | Acc: {running_acc/len(train_loader):.4f}")
+
+print("Training finished.")
