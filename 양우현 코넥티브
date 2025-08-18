@@ -1,15 +1,318 @@
-# CNN 실습 – 중간 제출 (Midterm)
+# CNN 실습 – 최종 결과물 제출 (Midterm)
+
+# 엑셀 llm
+# excel_labeling_all_in_one.py
+# ------------------------------------------------------------
+# STEN_cohort_SMC_preprocess.xlsx 를 읽어:
+#  - Sheet2(기본)의 빈칸(L1/2~L5/S1, need_check)을 채우고
+#  - 요약 설명 컬럼 'LLM_결과'를 생성
+#  - 오프라인 규칙 또는 OpenAI LLM 사용 선택
+#  - 결과를 전체 xlsx / Sheet2만 xlsx / CSV / (옵션) 분할 CSV 로 저장
+# ------------------------------------------------------------
+import os, re, json, argparse
+from typing import Dict, Any, Optional, List
+import pandas as pd
+from tqdm import tqdm
+
+TARGET_KEYS = ["L1/2","L2/3","L3/4","L4/5","L5/S1","need_check"]
+
+# -------------------
+# 텍스트/스키마 유틸
+# -------------------
+def preprocess_text(text: str) -> str:
+    if not isinstance(text, str):
+        return ""
+    text = re.sub(r"\s+", " ", text).strip()
+    cut = "영상의학과 전공의 응급판독입니다."
+    if cut in text:
+        text = text.split(cut)[0]
+    return text
+
+def coerce_bool(val) -> bool:
+    if isinstance(val, bool): return val
+    if isinstance(val, (int, float)): return bool(val)
+    if isinstance(val, str):
+        v = val.strip().lower()
+        if v in ["true","1","t","y","yes","참","진실"]: return True
+        if v in ["false","0","f","n","no","거짓",""]: return False
+    return False
+
+def normalize_schema(d: Dict[str, Any]) -> Dict[str, bool]:
+    out = {k: False for k in TARGET_KEYS}
+    for k in TARGET_KEYS:
+        if k in d: out[k] = coerce_bool(d[k])
+    return out
+
+def extract_json_block(s: str) -> Optional[Dict[str, Any]]:
+    if not s: return None
+    start, end = s.find("{"), s.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        try:
+            return json.loads(s[start:end+1])
+        except Exception:
+            pass
+    try:
+        return json.loads(s.replace("'", '"'))
+    except Exception:
+        return None
+
+# -------------------
+# 룰 기반(보수적) 추출기 + 요약
+# -------------------
+LEVEL_PATTERNS = {
+    "L1/2": [r"l\s*1\s*[/\-]\s*2", r"l1\s*[-–/]\s*2"],
+    "L2/3": [r"l\s*2\s*[/\-]\s*3", r"l2\s*[-–/]\s*3"],
+    "L3/4": [r"l\s*3\s*[/\-]\s*4", r"l3\s*[-–/]\s*4"],
+    "L4/5": [r"l\s*4\s*[/\-]\s*5", r"l4\s*[-–/]\s*5"],
+    "L5/S1": [r"l\s*5\s*[/\-]\s*s\s*1", r"l5\s*[-–/]\s*s1", r"l5s1"]
+}
+STENOSIS_WORDS = [
+    "stenosis","협착","협착증","canal stenosis",
+    "foraminal stenosis","neural foraminal narrowing",
+    "lateral recess stenosis","subarticular stenosis","central canal stenosis"
+]
+TRUE_SEVERITY = ["moderate","severe","중등","중등도","중증","심한","grade 2","grade2","grade 3","grade3"]
+MILD_WORDS = ["mild","경미","경도","grade 1","grade1","slight"]
+DISC_ONLY = ["protrusion","extrusion","herniation","herniated","bulging","bulge","돌출","탈출","탈출증","팽윤","팽대"]
+COMP_ONLY = ["compromise","compression","impingement","압박"]
+
+def has_any(words: List[str], s: str) -> bool:
+    s = s.lower()
+    return any(w in s for w in words)
+
+def match_any(patterns: List[str], s: str) -> bool:
+    for p in patterns:
+        if re.search(p, s, flags=re.I):
+            return True
+    return False
+
+def match_levels(text: str) -> List[str]:
+    s = text.lower()
+    levels = []
+    for k, pats in LEVEL_PATTERNS.items():
+        if any(re.search(p, s, flags=re.I) for p in pats):
+            levels.append(k)
+    return sorted(set(levels))
+
+def rule_based_labels(text: str) -> Dict[str, bool]:
+    text = preprocess_text(text)
+    low = text.lower()
+    out = {k: False for k in TARGET_KEYS}
+
+    has_sten = has_any(STENOSIS_WORDS, low)
+    has_level = any(match_any(pats, low) for pats in LEVEL_PATTERNS.values())
+    sev_true = has_any(TRUE_SEVERITY, low)
+    has_mild = has_any(MILD_WORDS, low)
+    disc_only = has_any(DISC_ONLY, low) and not has_sten
+    comp_only = has_any(COMP_ONLY, low) and not has_sten
+
+    if disc_only or comp_only:
+        out["need_check"] = False
+        return out
+
+    out["need_check"] = bool(has_sten and not has_level)
+
+    if has_sten and (sev_true or not has_mild):
+        for level, pats in LEVEL_PATTERNS.items():
+            if match_any(pats, low) and not has_mild:
+                out[level] = True
+    return out
+
+def rule_based_summary(text: str) -> str:
+    if not isinstance(text, str) or not text.strip():
+        return "텍스트 없음"
+    txt = preprocess_text(text)
+    low = txt.lower()
+    if has_any(["no unusual","no stenosis","정상 소견","이상 소견 없음","무특이","no postop. unusual","no post-operative unusual"], low):
+        return "협착 소견 없음 (No stenosis/특이 소견 없음)."
+    if has_any(DISC_ONLY, low) and not has_any(STENOSIS_WORDS, low):
+        lv = match_levels(txt)
+        lv_str = f" (레벨: {', '.join(lv)})" if lv else ""
+        return f"추간판 병변(herniation/protrusion 등) 소견{lv_str}; 협착 직접 언급은 없음."
+    if has_any(STENOSIS_WORDS, low):
+        lv = match_levels(txt)
+        sev = "중등도 이상 의심" if has_any(TRUE_SEVERITY, low) and not has_any(MILD_WORDS, low) else "중등도 미만 또는 미상"
+        lv_str = f" (레벨: {', '.join(lv)})" if lv else " (레벨 미상)"
+        return f"협착 소견({sev}){lv_str}."
+    return "명확한 협착/추간판 언급이 없어 판단 보류."
+
+# -------------------
+# OpenAI (옵션)
+# -------------------
+def call_openai(system_prompt: str, user_content: str, model: str = "gpt-4o-mini") -> Dict[str, bool]:
+    try:
+        from openai import OpenAI
+    except Exception as e:
+        raise RuntimeError("OpenAI SDK not installed. Run: pip install openai") from e
+    client = OpenAI()
+    resp = client.chat.completions.create(
+        model=model,
+        temperature=0,
+        messages=[
+            {"role":"system","content": system_prompt},
+            {"role":"user","content": user_content}
+        ],
+    )
+    txt = resp.choices[0].message.content
+    data = extract_json_block(txt)
+    if not data:
+        raise ValueError("LLM did not return valid JSON")
+    return normalize_schema(data)
+
+# -------------------
+# 저장 유틸
+# -------------------
+def save_outputs(df1: Optional[pd.DataFrame], df2: pd.DataFrame, out_path: str,
+                 sheet1_name="Sheet1", sheet2_name="Sheet2",
+                 also_sheet2_only=True, also_csv=True, split_csv_rows:int=0):
+    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    # full xlsx
+    with pd.ExcelWriter(out_path, engine="openpyxl") as writer:
+        if df1 is not None:
+            df1.to_excel(writer, index=False, sheet_name=sheet1_name)
+        df2.to_excel(writer, index=False, sheet_name=sheet2_name)
+    print(f"✅ Saved(full): {out_path}")
+
+    base, ext = os.path.splitext(out_path)
+    if also_sheet2_only:
+        p2 = f"{base}_sheet2_only{ext}"
+        with pd.ExcelWriter(p2, engine="openpyxl") as writer:
+            df2.to_excel(writer, index=False, sheet_name=sheet2_name)
+        print(f"✅ Saved(sheet2 only): {p2}")
+    if also_csv:
+        p3 = f"{base}_sheet2.csv"
+        df2.to_csv(p3, index=False, encoding="utf-8-sig")
+        print(f"✅ Saved(csv): {p3}")
+        if split_csv_rows and split_csv_rows > 0:
+            # split into chunks
+            n = len(df2)
+            part = 0
+            for start in range(0, n, split_csv_rows):
+                end = min(start + split_csv_rows, n)
+                part += 1
+                p = f"{base}_sheet2_part{part}.csv"
+                df2.iloc[start:end].to_csv(p, index=False, encoding="utf-8-sig")
+            print(f"✅ Saved(split csv, {part} parts): {base}_sheet2_part*.csv")
+
+# -------------------
+# 메인
+# -------------------
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--in", dest="inp", required=True, help="입력 엑셀 경로")
+    ap.add_argument("--out", default="", help="출력 엑셀 경로(미지정 시 입력 옆에 *_labeled.xlsx)")
+    ap.add_argument("--sheet1", default="Sheet1", help="원본 시트명(유지)")
+    ap.add_argument("--sheet2", default="Sheet2", help="라벨 시트명(채움)")
+    ap.add_argument("--text-col", default="검사결과", help="판독 텍스트 컬럼명")
+    ap.add_argument("--provider", choices=["offline","openai"], default="offline", help="라벨링 방식")
+    ap.add_argument("--prompt-file", default="프롬프트.txt", help="LLM system prompt 파일")
+    ap.add_argument("--model", default="gpt-4o-mini", help="LLM 모델")
+    ap.add_argument("--dry-run", type=int, default=0, help="앞에서 N행만 시범 처리")
+    ap.add_argument("--split-csv-rows", type=int, default=0, help="Sheet2 CSV를 N행씩 분할 저장(0=미사용)")
+    args = ap.parse_args()
+
+    # 경로/출력 기본
+    inp = args.inp
+    if not os.path.exists(inp):
+        raise SystemExit(f"❌ 입력 파일이 없습니다: {inp}")
+    if args.out:
+        out_path = args.out
+    else:
+        folder = os.path.dirname(inp)
+        base, ext = os.path.splitext(os.path.basename(inp))
+        out_path = os.path.join(folder, f"{base}_labeled.xlsx")
+
+    # 엑셀 로드
+    xls = pd.ExcelFile(inp)
+    df1 = xls.parse(args.sheet1) if args.sheet1 in xls.sheet_names else None
+    if args.sheet2 not in xls.sheet_names:
+        # Sheet2가 없으면 첫 시트를 사용
+        sheet2_name = xls.sheet_names[0]
+        df2 = xls.parse(sheet2_name)
+        args.sheet2 = sheet2_name
+    else:
+        df2 = xls.parse(args.sheet2)
+
+    # 텍스트 컬럼 확인
+    if args.text_col not in df2.columns:
+        raise SystemExit(f"❌ '{args.text_col}' 컬럼이 없습니다. 현재 컬럼: {list(df2.columns)}")
+
+    # 출력 컬럼 보장
+    for k in TARGET_KEYS:
+        if k not in df2.columns:
+            df2[k] = None
+    if "LLM_결과" not in df2.columns:
+        df2["LLM_결과"] = None
+    if "_llm_raw" not in df2.columns:
+        df2["_llm_raw"] = None
+    if "_error" not in df2.columns:
+        df2["_error"] = None
+
+    # LLM 프롬프트
+    system_prompt = None
+    if args.provider == "openai":
+        if os.path.exists(args.prompt_file):
+            with open(args.prompt_file, "r", encoding="utf-8") as f:
+                system_prompt = f.read().strip()
+        else:
+            system_prompt = (
+                "You are a radiology report classifier for lumbar spine stenosis. "
+                "Return STRICT JSON with keys L1/2,L2/3,L3/4,L4/5,L5/S1,need_check (booleans). "
+                "mild=false; moderate/severe=true; disc-only words=false; "
+                "no level but stenosis=need_check true."
+            )
+
+    n = len(df2) if args.dry_run <= 0 else min(args.dry_run, len(df2))
+    print(f"[INFO] provider={args.provider}, rows={n}, sheet2={args.sheet2}, text_col={args.text_col}")
+
+    # 처리
+    for i in tqdm(range(n), desc="Labeling"):
+        txt_raw = df2.loc[i, args.text_col]
+        txt = preprocess_text(txt_raw)
+
+        if not txt:
+            df2.loc[i, "_error"] = "empty_text"
+            for k in TARGET_KEYS:
+                if pd.isna(df2.loc[i, k]): df2.loc[i, k] = False
+            if pd.isna(df2.loc[i, "LLM_결과"]): df2.loc[i, "LLM_결과"] = "텍스트 없음"
+            continue
+
+        try:
+            # 라벨 (레벨별 bool + need_check)
+            if args.provider == "openai":
+                labels = call_openai(system_prompt, txt, model=args.model)
+            else:
+                labels = rule_based_labels(txt)
+
+            # 빈칸만 채우기
+            for k in TARGET_KEYS:
+                if pd.isna(df2.loc[i, k]):
+                    df2.loc[i, k] = bool(labels.get(k, False))
+
+            # 요약
+            if pd.isna(df2.loc[i, "LLM_결과"]) or not str(df2.loc[i, "LLM_결과"]).strip():
+                df2.loc[i, "LLM_결과"] = rule_based_summary(txt_raw)
+
+            # 원본 LLM 응답(디버깅/검수용)
+            df2.loc[i, "_llm_raw"] = json.dumps(labels, ensure_ascii=False)
+            df2.loc[i, "_error"] = ""
+        except Exception as e:
+            df2.loc[i, "_error"] = str(e)
+            # 보수 기본값
+            for k in TARGET_KEYS:
+                if pd.isna(df2.loc[i, k]): df2.loc[i, k] = False
+            if pd.isna(df2.loc[i, "LLM_결과"]):
+                df2.loc[i, "LLM_결과"] = "처리 실패(검수 필요)"
+
+    # 저장
+    save_outputs(df1, df2, out_path, sheet1_name=args.sheet1, sheet2_name=args.sheet2,
+                 also_sheet2_only=True, also_csv=True, split_csv_rows=args.split_csv_rows)
+
+if __name__ == "__main__":
+    main()
 
 본 저장소는 공개 척추 X-ray 데이터셋을 활용해 **3-클래스 분류(척추측만증 / 전방전위증 / 정상)** 를 수행하는 간단한 CNN 실습 프로젝트의 **중간 결과**를 정리한 것입니다.
 
-##  진행 현황(요약)
-- [x] 데이터셋 준비: Kaggle/기타 공개 소스 기반 이미지 정리
-- [x] 데이터 로더 구현: `VertebraeXrayDataset` (폴더/파일명 자동 라벨링 지원)
-- [x] 모델 구현: `SpineStenosisCNN` (입력 3채널, 출력 3클래스)
-- [x] 학습 스크립트: `train.py` (학습/검증/체크포인트/학습곡선 저장)
-- [ ] 성능 개선: 백본 교체(EfficientNet/ResNet), Augmentation 확장
-- [ ] 해석 가능성: Grad-CAM 시각화 추가
-- [ ] 배포/데모: 간단한 추론 스크립트 & Streamlit UI (선택)
 
 ---
 
